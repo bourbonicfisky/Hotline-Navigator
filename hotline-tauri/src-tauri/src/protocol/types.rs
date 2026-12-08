@@ -127,9 +127,19 @@ impl TextEncoding {
 }
 
 pub fn decode_bytes(data: &[u8], encoding: TextEncoding) -> String {
-    let text = match encoding {
-        TextEncoding::Utf8 => String::from_utf8_lossy(data),
-        TextEncoding::Macintosh => encoding_rs::MACINTOSH.decode(data).0,
+    // Try UTF-8 first regardless of the negotiated encoding. Modern
+    // clients send UTF-8, classic clients send MacRoman, and the wire
+    // carries no tag saying which is which, so the negotiated encoding
+    // only tells us what the server supports, not what each connected
+    // client sent. When the bytes are not valid UTF-8, fall back to
+    // MacRoman, so a classic nickname like "°syko™" (MacRoman bytes
+    // 0xA1 "syko" 0xAA) and a modern one like "°Psycho™" (UTF-8 bytes)
+    // both display correctly no matter which client typed them and
+    // which encoding the server negotiated. The negotiated encoding
+    // still governs what this client SENDS (see encode_text).
+    let text = match String::from_utf8(data.to_vec()) {
+        Ok(s) => s,
+        Err(_) => encoding_rs::MACINTOSH.decode(data).0.into_owned(),
     };
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
@@ -177,16 +187,25 @@ mod text_encoding_tests {
     }
 
     #[test]
-    fn conversion_uses_session_encoding_without_guessing() {
+    fn decoding_prefers_utf8_with_macintosh_fallback() {
+        // Valid UTF-8 decodes as UTF-8 under either negotiated encoding.
         assert_eq!(decode_bytes(b"\xc3\xa9", TextEncoding::Utf8), "é");
-        assert_eq!(decode_bytes(b"\xc3\xa9", TextEncoding::Macintosh), "√©");
+        assert_eq!(decode_bytes(b"\xc3\xa9", TextEncoding::Macintosh), "é");
+        // MacRoman bytes fall back to Macintosh under either encoding,
+        // so a classic nickname keeps its ring and trademark.
+        assert_eq!(decode_bytes(b"\xa1syko\xaa", TextEncoding::Utf8), "°syko™");
+        assert_eq!(decode_bytes(b"\xa1syko\xaa", TextEncoding::Macintosh), "°syko™");
+        // A modern UTF-8 nickname decodes correctly even when the server
+        // negotiated Macintosh, instead of showing as "¬∞Psycho‚Ñ¢".
+        assert_eq!(decode_bytes("°Psycho™".as_bytes(), TextEncoding::Macintosh), "°Psycho™");
+        assert_eq!(decode_bytes("°Psycho™".as_bytes(), TextEncoding::Utf8), "°Psycho™");
         for encoding in [TextEncoding::Macintosh, TextEncoding::Utf8] {
             assert_eq!(decode_bytes(&encode_text("åäö café", encoding), encoding), "åäö café");
         }
         assert_eq!(encode_text("café 日本語", TextEncoding::Macintosh), b"caf\x8e ???");
         assert_eq!(decode_bytes(&encode_text("日本語", TextEncoding::Utf8), TextEncoding::Utf8), "日本語");
         assert_eq!(decode_bytes(b"a\r\nb\rc\nd", TextEncoding::Utf8), "a\nb\nc\nd");
-        assert_eq!(decode_bytes(b"\xff", TextEncoding::Utf8), "�");
+        assert_eq!(decode_bytes(b"\xff", TextEncoding::Utf8), "ˇ");
     }
 
     #[test]
